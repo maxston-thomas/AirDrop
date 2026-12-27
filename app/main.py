@@ -8,6 +8,7 @@ import os
 import time
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlsplit
 from fastapi import (
     FastAPI, Request, Response, Depends, UploadFile, File, Form,
     HTTPException, status, WebSocket, WebSocketDisconnect
@@ -26,7 +27,8 @@ from app.network import (
 )
 from app.security import (
     session_manager, sanitize_filename, is_safe_path,
-    get_current_session, require_auth, require_host, extract_token_from_request
+    get_current_session, require_auth, require_host, extract_token_from_request,
+    is_loopback_peer
 )
 from app.checksum import calculate_sha256_file, verify_sha256
 from app.history import history_manager, format_bytes, format_speed
@@ -45,6 +47,20 @@ app = FastAPI(
 
 # Mount static directory for CSS, JavaScript, icons, etc.
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.middleware("http")
+async def reject_cross_origin_mutations(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin:
+            parsed_origin = urlsplit(origin)
+            if parsed_origin.scheme != request.url.scheme or parsed_origin.netloc != request.headers.get("host"):
+                return JSONResponse(
+                    {"detail": "Cross-origin requests are not allowed"},
+                    status_code=status.HTTP_403_FORBIDDEN
+                )
+    return await call_next(request)
 
 
 # Pydantic schemas for request validation
@@ -157,7 +173,11 @@ async def get_network_info():
     """
     primary_ip = get_local_ip()
     port = settings.port
-    access_url = get_access_url(port=port, ip=primary_ip)
+    access_url = get_access_url(
+        port=port,
+        ip=primary_ip,
+        scheme="https" if settings.ssl_certfile and settings.ssl_keyfile else "http"
+    )
     interfaces = get_all_network_interfaces()
 
     qr_svg = generate_qr_code_svg(access_url)
@@ -181,10 +201,10 @@ async def get_session_state(request: Request):
     - Paired client sees authenticated status and permissions.
     - Unpaired guest sees pairing prompt.
     """
-    client_ip = request.headers.get("X-Forwarded-For") or (request.client.host if request.client else "unknown")
+    client_ip = request.client.host if request.client else "unknown"
+    session = await get_current_session(request)
 
-    # If connecting directly from localhost, the laptop is ALWAYS the host!
-    if client_ip in ("127.0.0.1", "::1", "localhost"):
+    if session and session.get("role") == "host":
         pairing_code, remaining = session_manager.get_pairing_code()
         pending = session_manager.get_pending_requests()
         connected_devices = session_manager.get_connected_devices()
@@ -198,11 +218,9 @@ async def get_session_state(request: Request):
             "connected_devices": connected_devices,
             "is_device_connected": len(connected_devices) > 0,
             "active_device": connected_devices[0] if connected_devices else None,
-            "staged_count": len(transfer_manager.staged_files),
-            "host_token": session_manager.host_token
+            "staged_count": len(transfer_manager.staged_files)
         }
 
-    session = await get_current_session(request)
     if session and session.get("role") == "client":
         return {
             "authenticated": True,
@@ -234,17 +252,6 @@ async def submit_pairing_code(payload: PairRequestSchema, request: Request):
     if not success:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
 
-    # Notify host laptop via WebSocket in real-time
-    await ws_manager.broadcast({
-        "event": "pairing_requested",
-        "data": {
-            "request_id": req_id,
-            "client_ip": client_ip,
-            "user_agent": user_agent,
-            "code": payload.code
-        }
-    })
-
     return {
         "success": True,
         "message": msg,
@@ -253,33 +260,36 @@ async def submit_pairing_code(payload: PairRequestSchema, request: Request):
 
 
 @app.get("/api/pair/status/{request_id}")
-async def check_pairing_status(request_id: str):
+async def check_pairing_status(request_id: str, request: Request, response: Response):
     """Mobile client polls status of its pairing request until host approves/rejects."""
     status_dict = session_manager.get_request_status(request_id)
+    token = status_dict.pop("token", None)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    if token:
+        response.set_cookie(
+            "airlink_token",
+            token,
+            httponly=True,
+            secure=request.url.scheme == "https",
+            samesite="strict",
+            path="/",
+            max_age=settings.session_expiry
+        )
     return status_dict
 
 
 @app.post("/api/pair/approve")
 async def approve_pairing(payload: PairActionSchema, session: dict = Depends(require_host)):
     """Host approves a pending pairing request."""
-    success, token = session_manager.approve_pairing_request(payload.request_id)
+    success, _ = session_manager.approve_pairing_request(payload.request_id)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Request not found or has expired"
         )
 
-    # Notify all clients via WebSocket
-    await ws_manager.broadcast({
-        "event": "pairing_decision",
-        "data": {
-            "request_id": payload.request_id,
-            "status": "approved",
-            "token": token
-        }
-    })
-
-    return {"success": True, "token": token}
+    return {"success": True}
 
 
 @app.post("/api/pair/reject")
@@ -288,14 +298,6 @@ async def reject_pairing(payload: PairActionSchema, session: dict = Depends(requ
     success = session_manager.reject_pairing_request(payload.request_id)
     if not success:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
-
-    await ws_manager.broadcast({
-        "event": "pairing_decision",
-        "data": {
-            "request_id": payload.request_id,
-            "status": "rejected"
-        }
-    })
 
     return {"success": True}
 
@@ -318,7 +320,7 @@ async def refresh_pairing_code(session: dict = Depends(require_host)):
 
 
 @app.post("/api/session/disconnect")
-async def disconnect_session(request: Request):
+async def disconnect_session(request: Request, response: Response):
     """Terminates active session and revokes authentication token."""
     token = extract_token_from_request(request)
     if token:
@@ -327,10 +329,16 @@ async def disconnect_session(request: Request):
         await ws_manager.broadcast({
             "event": "session_disconnected",
             "data": {
-                "token": token,
                 "devices": session_manager.get_connected_devices()
             }
         })
+    response.delete_cookie(
+        "airlink_token",
+        path="/",
+        secure=request.url.scheme == "https",
+        httponly=True,
+        samesite="strict"
+    )
     return {"success": True, "message": "Session terminated"}
 
 
@@ -445,8 +453,9 @@ async def upload_file(
         direction=direction or "phone_to_laptop",
         transfer_id=transfer_id
     )
+    result["direction"] = direction or "phone_to_laptop"
 
-    if direction == "laptop_to_phone":
+    if result["direction"] == "laptop_to_phone":
         saved_path = TRANSFERS_DIR / result["filename"]
         transfer_manager.stage_file(
             filename=result["filename"],
@@ -542,13 +551,24 @@ async def websocket_endpoint(websocket: WebSocket):
     WebSocket endpoint for real-time live transfer progress, pairing requests,
     and instantaneous cross-device status synchronization.
     """
-    token = websocket.query_params.get("token")
-    session = session_manager.validate_session(token)
+    origin = websocket.headers.get("origin")
+    if origin:
+        parsed_origin = urlsplit(origin)
+        expected_scheme = "https" if websocket.url.scheme == "wss" else "http"
+        if parsed_origin.scheme != expected_scheme or parsed_origin.netloc != websocket.headers.get("host"):
+            await websocket.close(code=1008)
+            return
+
+    token = websocket.cookies.get("airlink_token")
+    session = session_manager.validate_session(token) if token else None
     client_host = websocket.client.host if websocket.client else ""
-    if not session and client_host in ("127.0.0.1", "::1", "localhost"):
+    if not session and is_loopback_peer(client_host):
         session = session_manager.active_sessions.get(session_manager.host_token)
         token = session_manager.host_token
-    role = session["role"] if session else "guest"
+    if not session:
+        await websocket.close(code=1008)
+        return
+    role = session["role"]
 
     await ws_manager.connect(websocket, token=token, role=role)
 

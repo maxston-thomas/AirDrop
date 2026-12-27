@@ -101,6 +101,14 @@ AirDrop bridges Windows laptops and mobile devices through an **offline, browser
    - Start the server on `0.0.0.0:8000`.
    - Print the local access URL.
 
+To use HTTPS, first configure a certificate trusted by the phone and laptop, then launch from PowerShell:
+```powershell
+$env:AIRLINK_SSL_CERTFILE = "C:\path\to\trusted-cert.pem"
+$env:AIRLINK_SSL_KEYFILE = "C:\path\to\private-key.pem"
+.\run.bat
+```
+Both variables are required together. Without them, `run.bat` serves HTTP.
+
 ### Option B: Manual Command Line
 ```powershell
 # 1. Navigate to the project directory
@@ -150,12 +158,12 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
   - On the phone, tap the **Upload Files to Laptop** card.
   - Choose one or more photos, videos, or documents.
   - The live progress bar shows bytes transferred, transfer speed (e.g., `18.4 MB/s`), and calculated SHA-256 hash.
-  - Files are saved immediately into the laptop's `transfers/` directory.
+  - Files are saved into `transfers/` and automatically downloaded by the open laptop dashboard to the browser's configured download location.
 - **To Send from Laptop to Phone:**
   - On the laptop, drag and drop files onto the **Stage Files for Mobile Phone** card (or click to browse).
   - Click **Transfer Now**.
-  - The phone interface automatically refreshes via WebSocket, showing the files in the **Available Files to Download** list.
-  - Tap **Download** on the phone to save the file.
+  - The phone automatically downloads newly staged files to the browser's configured download location (normally **Downloads**).
+  - If prompted, allow multiple downloads from the AirDrop page. Browser settings determine the save location and may require confirmation.
 
 ---
 
@@ -169,8 +177,9 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 5. **No Filesystem Traversal:** Remote clients can only access files explicitly staged in the active session. Arbitrary disk browsing is strictly prohibited.
 
 ### Security Limitations (Documented for Academic Transparency)
-- The initial version uses standard unencrypted HTTP (`http://`) over a local private subnet. Because transfers occur over a trusted WPA2/WPA3 private home Wi-Fi or laptop hotspot, traffic is protected by Wi-Fi link-layer encryption.
-- It is not end-to-end encrypted at the application layer (TLS). Do not operate AirLink on untrusted public open Wi-Fi networks (e.g., airports, coffee shops) without establishing a direct private hotspot.
+- Without TLS certificate settings, the server uses unencrypted HTTP (`http://`) over the local network. Do not use this mode on untrusted or shared Wi-Fi; nearby network users could observe session and file traffic.
+- To enable HTTPS/WSS, set `AIRLINK_SSL_CERTFILE` and `AIRLINK_SSL_KEYFILE` to a certificate and private key before running `run.bat`. The certificate must be trusted by the laptop and phone and include the access IP in its subject alternative names; an untrusted self-signed certificate still triggers browser warnings.
+- For a trusted offline setup, use a certificate issued by a local CA and install that CA's root certificate on both devices, or use a publicly trusted certificate with suitable local DNS. Never commit the private key to the repository.
 
 ---
 

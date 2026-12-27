@@ -7,6 +7,7 @@ and strict filename sanitization against path traversal attacks.
 import os
 import re
 import time
+import ipaddress
 import secrets
 import unicodedata
 from pathlib import Path
@@ -329,7 +330,7 @@ session_manager = SessionManager()
 
 
 def extract_token_from_request(request: Request) -> Optional[str]:
-    """Extracts authentication token from Authorization header, Cookie, or query param."""
+    """Extracts authentication token from authorization headers or the session cookie."""
     # 1. Authorization: Bearer <token>
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
@@ -345,24 +346,26 @@ def extract_token_from_request(request: Request) -> Optional[str]:
     if cookie_token:
         return cookie_token.strip()
 
-    # 4. Query param
-    query_token = request.query_params.get("token")
-    if query_token:
-        return query_token.strip()
-
     return None
+
+
+def is_loopback_peer(peer: str) -> bool:
+    try:
+        return ipaddress.ip_address(peer).is_loopback
+    except ValueError:
+        return False
 
 
 async def get_current_session(request: Request) -> Optional[dict]:
     """Dependency that returns the session dictionary or None if unauthenticated."""
+    client_host = request.client.host if request.client else ""
     token = extract_token_from_request(request)
     if token:
-        # If token was supplied, it must be strictly valid
-        return session_manager.validate_session(token)
+        session = session_manager.validate_session(token)
+        if session and (session.get("role") != "host" or is_loopback_peer(client_host)):
+            return session
 
-    # Only if NO token was supplied, check if local loopback host
-    client_host = request.headers.get("X-Forwarded-For") or (request.client.host if request.client else "")
-    if client_host in ("127.0.0.1", "::1", "localhost"):
+    if is_loopback_peer(client_host):
         return session_manager.active_sessions.get(session_manager.host_token)
 
     return None
@@ -381,14 +384,11 @@ async def require_auth(request: Request) -> dict:
 
 async def require_host(request: Request) -> dict:
     """Dependency requiring host privileges."""
-    client_host = request.headers.get("X-Forwarded-For") or (request.client.host if request.client else "")
-    if client_host in ("127.0.0.1", "::1", "localhost"):
+    client_host = request.client.host if request.client else ""
+    if is_loopback_peer(client_host):
         return session_manager.active_sessions.get(session_manager.host_token)
 
-    session = await get_current_session(request)
-    if not session or session.get("role") != "host":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Host privileges required."
-        )
-    return session
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Forbidden: Host privileges required."
+    )

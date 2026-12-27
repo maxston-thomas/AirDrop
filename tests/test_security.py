@@ -6,7 +6,9 @@ path traversal sanitization, and session revocation.
 
 import time
 import pytest
+from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
+from starlette.websockets import WebSocketDisconnect
 from app.main import app
 from app.security import (
     session_manager, sanitize_filename, is_safe_path
@@ -17,13 +19,17 @@ from app.config import TRANSFERS_DIR
 @pytest.mark.asyncio
 async def test_unauthorized_access_rejection():
     """Unauthenticated clients must be rejected with 401 on protected endpoints."""
-    transport = ASGITransport(app=app)
-    # Using an external client IP (192.168.1.99) so it is not treated as loopback host
+    transport = ASGITransport(app=app, client=("192.168.1.99", 12345))
     async with AsyncClient(
         transport=transport,
         base_url="http://test",
-        headers={"X-Forwarded-For": "192.168.1.99"}
+        headers={"X-Forwarded-For": "127.0.0.1"}
     ) as client:
+        state = await client.get("/api/session/state")
+        assert state.status_code == 200
+        assert state.json()["role"] == "guest"
+        assert "host_token" not in state.json()
+
         # Protected files endpoint
         resp_files = await client.get("/api/files")
         assert resp_files.status_code == 401
@@ -39,12 +45,30 @@ async def test_unauthorized_access_rejection():
         resp_history = await client.get("/api/transfers")
         assert resp_history.status_code == 401
 
+        cross_origin = await client.post(
+            "/api/pair/request",
+            json={"code": "000000"},
+            headers={"Origin": "https://attacker.example"}
+        )
+        assert cross_origin.status_code == 403
+
+
+def test_unauthenticated_websocket_is_rejected():
+    client = TestClient(app, client=("192.168.1.99", 12345))
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws?token=forged"):
+            pass
+
 
 @pytest.mark.asyncio
 async def test_pairing_workflow_and_approval():
     """Tests the complete mobile pairing workflow: submit code, host approve, client access."""
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    client_transport = ASGITransport(app=app, client=("192.168.1.99", 12345))
+    host_transport = ASGITransport(app=app, client=("127.0.0.1", 12346))
+    async with (
+        AsyncClient(transport=client_transport, base_url="http://test") as client,
+        AsyncClient(transport=host_transport, base_url="http://test") as host
+    ):
         # 1. Get host pairing code
         pairing_code, _ = session_manager.get_pairing_code()
         assert len(pairing_code) == 6
@@ -67,34 +91,26 @@ async def test_pairing_workflow_and_approval():
         assert status_resp.json()["status"] == "pending"
 
         # 5. Host approves the pairing request
-        approve_resp = await client.post(
+        approve_resp = await host.post(
             "/api/pair/approve",
-            json={"request_id": request_id},
-            headers={"Authorization": f"Bearer {session_manager.host_token}"}
+            json={"request_id": request_id}
         )
         assert approve_resp.status_code == 200
-        auth_token = approve_resp.json()["token"]
-        assert auth_token is not None
+        assert "token" not in approve_resp.json()
 
-        # 6. Verify client now has access using this token
-        auth_files_resp = await client.get(
-            "/api/files",
-            headers={"Authorization": f"Bearer {auth_token}"}
-        )
+        # 6. The approved status poll sets an HttpOnly cookie instead of returning a token.
+        approved_status = await client.get(f"/api/pair/status/{request_id}")
+        assert approved_status.json() == {"status": "approved"}
+        assert "httponly" in approved_status.headers.get("set-cookie", "").lower()
+        auth_files_resp = await client.get("/api/files")
         assert auth_files_resp.status_code == 200
 
         # 7. Disconnect / Revoke session
-        disco_resp = await client.post(
-            "/api/session/disconnect",
-            headers={"Authorization": f"Bearer {auth_token}"}
-        )
+        disco_resp = await client.post("/api/session/disconnect")
         assert disco_resp.status_code == 200
 
-        # 8. Token is now invalid
-        post_disco_resp = await client.get(
-            "/api/files",
-            headers={"Authorization": f"Bearer {auth_token}"}
-        )
+        # 8. Revocation removes the cookie and protected access.
+        post_disco_resp = await client.get("/api/files")
         assert post_disco_resp.status_code == 401
 
 

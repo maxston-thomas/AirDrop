@@ -14,7 +14,7 @@
   const state = {
     role: 'guest', // 'host', 'client', 'guest'
     connectionState: 'WAITING_FOR_DEVICE', // WAITING_FOR_DEVICE, PAIRING_PENDING, CONNECTED, DISCONNECTED
-    token: localStorage.getItem('airlink_token') || null,
+    token: null,
     hostToken: null,
     pairingCode: '------',
     codeRemaining: 0,
@@ -26,6 +26,11 @@
     ws: null,
     wsConnected: false,
     stagedFiles: [],
+    automaticDownloadIds: new Set(),
+    automaticDownloadQueue: [],
+    automaticDownloadTimer: null,
+    receivedTransferQueue: [],
+    receivedTransferTimer: null,
     selectedFilesToSend: [],
     activeTransfers: {},
     localInitiatedTransfers: new Set(),
@@ -151,13 +156,7 @@
   }
 
   function getAuthHeaders() {
-    const headers = {};
-    const token = state.token || state.hostToken;
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-      headers['X-AirLink-Token'] = token;
-    }
-    return headers;
+    return {};
   }
 
   function getDeviceIconSvg(deviceName) {
@@ -286,9 +285,9 @@
       state.connectedDevices = data.connected_devices || [];
 
       if (data.role === 'host') {
-        state.hostToken = data.host_token;
-        state.token = data.host_token;
-        localStorage.setItem('airlink_token', data.host_token);
+        state.hostToken = null;
+        state.token = null;
+        localStorage.removeItem('airlink_token');
         updateHostView(data);
       } else if (data.role === 'client' && data.authenticated) {
         updateClientAuthenticatedView();
@@ -461,17 +460,18 @@
       banner.className = 'pairing-request-alert';
       banner.setAttribute('data-id', req.request_id);
       banner.innerHTML = `
-        <div class="pairing-request-header">
-          Device Authorization Request: ${req.user_agent.split(' ')[0]} (${req.client_ip})
-        </div>
+        <div class="pairing-request-header"></div>
         <div style="font-size: 0.8125rem; color: var(--text-secondary); line-height: 1.4;">
-          A mobile device entered pairing code <strong style="font-family: var(--font-mono); font-weight: 700;">${req.code || '******'}</strong> and is requesting permission to transfer files.
+          A mobile device entered pairing code <strong style="font-family: var(--font-mono); font-weight: 700;"></strong> and is requesting permission to transfer files.
         </div>
         <div class="pairing-request-actions">
-          <button class="btn btn-secondary btn-sm reject-btn" data-id="${req.request_id}">Reject</button>
-          <button class="btn btn-primary btn-sm approve-btn" data-id="${req.request_id}">Approve Device</button>
+          <button class="btn btn-secondary btn-sm reject-btn">Reject</button>
+          <button class="btn btn-primary btn-sm approve-btn">Approve Device</button>
         </div>
       `;
+      banner.querySelector('.pairing-request-header').textContent =
+        `Device Authorization Request: ${String(req.user_agent || '').split(' ')[0]} (${String(req.client_ip || '')})`;
+      banner.querySelector('strong').textContent = String(req.code || '******');
       elements.pairingBannerContainer.appendChild(banner);
 
       banner.querySelector('.approve-btn').addEventListener('click', () => handlePairDecision(req.request_id, true));
@@ -564,15 +564,17 @@
         if (!res.ok) return;
         const data = await res.json();
 
-        if (data.status === 'approved' && data.token) {
+        if (data.status === 'approved') {
           clearInterval(interval);
-          state.token = data.token;
-          localStorage.setItem('airlink_token', data.token);
           elements.pairStatusMessage.textContent = 'Authorized! Connecting...';
           elements.pairStatusMessage.style.color = 'var(--success)';
           showToast('Device authorized successfully!', 'success');
+          if (state.ws) {
+            state.ws.close();
+            state.ws = null;
+          }
+          await checkSessionState();
           initWebSocket();
-          checkSessionState();
         } else if (data.status === 'rejected') {
           clearInterval(interval);
           elements.pairStatusMessage.textContent = 'Pairing was rejected by the laptop.';
@@ -1090,8 +1092,100 @@
     }
   }
 
+  function saveAutomaticDownloadIds() {
+    try {
+      localStorage.setItem(
+        'airlink_automatic_download_ids',
+        JSON.stringify(Array.from(state.automaticDownloadIds).slice(-200))
+      );
+    } catch (err) {
+      console.warn('Could not save automatic download state:', err);
+    }
+  }
+
+  function restoreAutomaticDownloadIds() {
+    try {
+      const savedIds = JSON.parse(localStorage.getItem('airlink_automatic_download_ids') || '[]');
+      if (Array.isArray(savedIds)) {
+        savedIds.filter(id => typeof id === 'string').forEach(id => state.automaticDownloadIds.add(id));
+      }
+    } catch (err) {
+      console.warn('Could not restore automatic download state:', err);
+    }
+  }
+
+  function startAutomaticDownload(file) {
+    if (state.role !== 'client') return;
+
+    const link = document.createElement('a');
+    link.href = `/api/files/${encodeURIComponent(file.file_id)}/download`;
+    link.download = file.filename;
+    link.hidden = true;
+    link.addEventListener('click', () => showToast(`Download started in your browser: ${file.filename}`, 'info'));
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  function queueAutomaticDownloads(files) {
+    if (state.role !== 'client') return;
+
+    files.forEach(file => {
+      if (!file.file_id || state.automaticDownloadIds.has(file.file_id)) return;
+      state.automaticDownloadIds.add(file.file_id);
+      state.automaticDownloadQueue.push(file);
+    });
+    saveAutomaticDownloadIds();
+
+    if (state.automaticDownloadQueue.length && !state.automaticDownloadTimer) {
+      const downloadNext = () => {
+        state.automaticDownloadTimer = null;
+        const file = state.automaticDownloadQueue.shift();
+        if (file) startAutomaticDownload(file);
+        if (state.automaticDownloadQueue.length) {
+          state.automaticDownloadTimer = setTimeout(downloadNext, 1200);
+        }
+      };
+      state.automaticDownloadTimer = setTimeout(downloadNext, 300);
+    }
+  }
+
+  function performAutomaticReceivedDownload(transfer) {
+    const link = document.createElement('a');
+    link.href = `/api/transfers/${encodeURIComponent(transfer.transfer_id)}/download`;
+    link.download = transfer.filename;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    showToast(`Downloading received file to this laptop: ${transfer.filename}`, 'info');
+  }
+
+  function queueAutomaticReceivedTransfer(transfer) {
+    if (state.role !== 'host' || transfer.direction !== 'phone_to_laptop' || !transfer.transfer_id) return;
+
+    const downloadId = `transfer:${transfer.transfer_id}`;
+    if (state.automaticDownloadIds.has(downloadId)) return;
+    state.automaticDownloadIds.add(downloadId);
+    saveAutomaticDownloadIds();
+    state.receivedTransferQueue.push(transfer);
+
+    if (!state.receivedTransferTimer) {
+      const downloadNext = () => {
+        state.receivedTransferTimer = null;
+        const nextTransfer = state.receivedTransferQueue.shift();
+        if (nextTransfer) performAutomaticReceivedDownload(nextTransfer);
+        if (state.receivedTransferQueue.length) {
+          state.receivedTransferTimer = setTimeout(downloadNext, 1200);
+        }
+      };
+      state.receivedTransferTimer = setTimeout(downloadNext, 300);
+    }
+  }
+
   function renderIncomingFiles(files) {
     if (!elements.incomingFilesList) return;
+    queueAutomaticDownloads(files || []);
     if (!files || files.length === 0) {
       elements.incomingFilesList.innerHTML = '<div class="empty-state">No incoming files staged right now.</div>';
       return;
@@ -1118,7 +1212,7 @@
           </div>
         </div>
         <div>
-          <a href="/api/files/${f.file_id}/download?token=${state.token || state.hostToken}" class="btn btn-primary btn-sm download-action-btn" download="${f.filename}">
+          <a href="/api/files/${encodeURIComponent(f.file_id)}/download" class="btn btn-primary btn-sm download-action-btn" download="${f.filename}">
             Download
           </a>
         </div>
@@ -1239,7 +1333,7 @@
 
         ${item.has_local_file ? `
           <div style="margin-top: 0.6rem; text-align: right;">
-            <a href="/api/transfers/${item.transfer_id}/download?token=${state.token || state.hostToken}" class="btn btn-secondary btn-sm" download="${item.filename}">
+            <a href="/api/transfers/${encodeURIComponent(item.transfer_id)}/download" class="btn btn-secondary btn-sm" download="${item.filename}">
               Download Copy
             </a>
           </div>
@@ -1369,8 +1463,7 @@
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = state.token || state.hostToken || '';
-    const wsUrl = `${protocol}//${window.location.host}/ws?token=${token}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
 
     try {
       state.ws = new WebSocket(wsUrl);
@@ -1417,18 +1510,6 @@
         setConnectionState('PAIRING_PENDING');
         checkSessionState();
       }
-    } else if (event === 'pairing_decision') {
-      if (state.pendingRequestId && data.request_id === state.pendingRequestId) {
-        if (data.status === 'approved' && data.token) {
-          state.token = data.token;
-          localStorage.setItem('airlink_token', data.token);
-          checkSessionState();
-        }
-      } else if (state.role === 'host') {
-        const banner = document.querySelector(`[data-id="${data.request_id}"]`);
-        if (banner) banner.remove();
-        checkSessionState();
-      }
     } else if (event === 'code_refreshed') {
       state.pairingCode = data.pairing_code;
       state.codeRemaining = data.remaining_seconds;
@@ -1458,6 +1539,7 @@
         updateTransferProgress(data.transfer_id, data.loaded, data.total, data.speed, data.eta);
       }
     } else if (event === 'transfer_completed') {
+      queueAutomaticReceivedTransfer(data);
       completeTransferCard(data.transfer_id, data);
       loadHistory();
       loadStagedFiles();
@@ -1481,8 +1563,7 @@
       state.historyItems = [];
       renderFilteredHistory();
     } else if (event === 'session_disconnected') {
-      if (data.token === state.token) {
-        localStorage.removeItem('airlink_token');
+      if (state.role === 'client') {
         location.reload();
       }
     }
@@ -1492,8 +1573,12 @@
 
   initTheme();
   loadNetworkInfo();
+  restoreAutomaticDownloadIds();
+  localStorage.removeItem('airlink_token');
   checkSessionState().then(() => {
-    initWebSocket();
+    if (state.role === 'host' || state.role === 'client') {
+      initWebSocket();
+    }
   });
 
   // Host background polling: check pending pairing requests every 1.5s as an ultra-fast fallback
