@@ -45,14 +45,31 @@ if %ERRORLEVEL% neq 0 (
 if not exist "transfers" mkdir transfers
 
 :: 5. Determine Local IPv4 Address
+if defined AIRLINK_SSL_CERTFILE if not defined AIRLINK_SSL_KEYFILE (
+    echo [ERROR] Set both AIRLINK_SSL_CERTFILE and AIRLINK_SSL_KEYFILE to enable HTTPS.
+    pause
+    exit /b 1
+)
+if defined AIRLINK_SSL_KEYFILE if not defined AIRLINK_SSL_CERTFILE (
+    echo [ERROR] Set both AIRLINK_SSL_CERTFILE and AIRLINK_SSL_KEYFILE to enable HTTPS.
+    pause
+    exit /b 1
+)
+
 for /f "delims=" %%a in ('.\.venv\Scripts\python.exe -c "from app.network import get_local_ip; print(get_local_ip())"') do set LOCAL_IP=%%a
 
 echo.
 echo ======================================================================
 echo  AirDrop Server Ready!
 echo.
-echo  Local Laptop URL:    http://localhost:8000
-echo  Mobile Access URL:   http://%LOCAL_IP%:8000
+if defined AIRLINK_SSL_CERTFILE (
+    echo  Local Laptop URL:    https://localhost:8000
+    echo  Mobile Access URL:   https://%LOCAL_IP%:8000
+) else (
+    echo [WARNING] HTTPS is disabled. Use only a trusted private network.
+    echo  Local Laptop URL:    http://localhost:8000
+    echo  Mobile Access URL:   http://%LOCAL_IP%:8000
+)
 echo.
 echo  Instructions:
 echo  1. Connect your phone to the same Wi-Fi or laptop Mobile Hotspot.
@@ -65,6 +82,10 @@ echo ======================================================================
 echo.
 
 :: 6. Launch Uvicorn Server bound to 0.0.0.0
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+if defined AIRLINK_SSL_CERTFILE (
+    .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --ssl-certfile "%AIRLINK_SSL_CERTFILE%" --ssl-keyfile "%AIRLINK_SSL_KEYFILE%"
+) else (
+    .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+)
 
 pause

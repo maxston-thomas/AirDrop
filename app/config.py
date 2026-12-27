@@ -6,6 +6,7 @@ Configures network settings, storage paths, security constraints, and transfer l
 import os
 import secrets
 from pathlib import Path
+from typing import Optional
 from pydantic import BaseModel
 
 # Base directory for the AirLink application
@@ -25,6 +26,11 @@ DATABASE_PATH = BASE_DIR / "transfers.db"
 # Server network binding
 DEFAULT_HOST = os.getenv("AIRLINK_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.getenv("AIRLINK_PORT", "8000"))
+SSL_CERTFILE = os.getenv("AIRLINK_SSL_CERTFILE")
+SSL_KEYFILE = os.getenv("AIRLINK_SSL_KEYFILE")
+
+if bool(SSL_CERTFILE) != bool(SSL_KEYFILE):
+    raise ValueError("Set both AIRLINK_SSL_CERTFILE and AIRLINK_SSL_KEYFILE to enable HTTPS.")
 
 # Transfer constraints
 # Default: 2 GB maximum upload size
@@ -51,6 +57,8 @@ class AppSettings(BaseModel):
     version: str = APP_VERSION
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    ssl_certfile: Optional[str] = SSL_CERTFILE
+    ssl_keyfile: Optional[str] = SSL_KEYFILE
     max_upload_size: int = MAX_UPLOAD_SIZE
     chunk_size: int = CHUNK_SIZE
     pairing_expiry: int = PAIRING_CODE_EXPIRY_SECONDS

@@ -135,10 +135,10 @@ def get_local_ip() -> str:
     return "127.0.0.1"
 
 
-def get_access_url(port: int = 8000, ip: Optional[str] = None) -> str:
-    """Constructs the HTTP access URL for the mobile device."""
+def get_access_url(port: int = 8000, ip: Optional[str] = None, scheme: str = "http") -> str:
+    """Constructs the access URL for the mobile device."""
     target_ip = ip or get_local_ip()
-    return f"http://{target_ip}:{port}"
+    return f"{scheme}://{target_ip}:{port}"
 
 
 def generate_qr_code_svg(content: str) -> str:

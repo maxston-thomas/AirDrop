@@ -14,6 +14,45 @@ from app.security import session_manager
 from app.checksum import calculate_sha256_file, verify_sha256
 from app.history import history_manager
 from app.transfer_manager import transfer_manager
+from app.websocket_manager import ws_manager
+
+
+@pytest.mark.asyncio
+async def test_upload_completion_includes_direction(monkeypatch):
+    """Completed upload events identify the direction for receiver-side handling."""
+    events = []
+    result = {
+        "transfer_id": "auto-download-test",
+        "filename": "received.txt",
+        "file_size": 5,
+        "file_size_formatted": "5 B",
+        "sha256": "0" * 64,
+        "verified": True
+    }
+
+    async def save_upload(**kwargs):
+        return result.copy()
+
+    async def capture_broadcast(message):
+        events.append(message)
+
+    monkeypatch.setattr(transfer_manager, "save_uploaded_stream", save_upload)
+    monkeypatch.setattr(ws_manager, "broadcast", capture_broadcast)
+    transport = ASGITransport(app=app)
+    auth_header = {"Authorization": f"Bearer {session_manager.host_token}"}
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/uploads",
+            files={"file": ("received.txt", b"hello", "text/plain")},
+            data={"direction": "phone_to_laptop"},
+            headers=auth_header
+        )
+
+    assert response.status_code == 200
+    assert response.json()["direction"] == "phone_to_laptop"
+    assert events[-1]["event"] == "transfer_completed"
+    assert events[-1]["data"]["direction"] == "phone_to_laptop"
 
 
 @pytest.mark.asyncio
